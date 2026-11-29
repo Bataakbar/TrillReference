@@ -208,6 +208,16 @@ test('buildFetchWindows chunks 1m and 3m 30-day lookbacks into contiguous <=7-da
   const single = buildFetchWindows(nowMs, tf5m.daysBack, tf5m.maxDaysPerRequest);
   assert.equal(single.length, 1);
   assert.equal((nowMs - single[0].period1.getTime()) / dayMs, tf5m.daysBack);
+
+  // 2m-45m intraday horizons maximize Yahoo's ~60-day window (59.5d safe bound)
+  for (const key of ['2m', '5m', '10m', '15m', '30m', '45m']) {
+    const tf = getTimeframeByKey(key)!;
+    assert.equal(tf.daysBack, 59.5, `${key} should target 59.5d (~60d Yahoo limit)`);
+  }
+  for (const key of ['5m', '10m', '15m', '30m', '45m']) {
+    const tf = getTimeframeByKey(key)!;
+    assert.equal(tf.initialDays, 59.5, `${key} should load full ~60d history upfront`);
+  }
 });
 
 test('TIMEFRAMES defines valid lazy-loading initialDays, chunkDays, and IPO/intraday horizons', () => {
