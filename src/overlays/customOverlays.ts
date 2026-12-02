@@ -18,6 +18,7 @@ import {
   resolveThemeAwareOverlayColor,
   snapOverlayPriceForSymbol,
 } from './overlayPriceSnap';
+import { computeMeasureStats } from './measureMath';
 
 export function buildKLineOverlayStyles(style: DrawingOverlayStyle): DeepPartial<OverlayStyle> {
   const dash = lineDashToKLine(style.lineStyle);
@@ -338,6 +339,69 @@ export function registerCustomOverlays(): void {
       ctx.strokeStyle = borderColor;
       ctx.lineWidth = Math.max(1, borderSize);
       ctx.stroke();
+      ctx.restore();
+    },
+  });
+
+  // Custom 3-line floating badge for TradingView-style Measure tool
+  registerFigure<{
+    centerX: number;
+    anchorTopY: number;
+    anchorBottomY: number;
+    boundingWidth: number;
+    boundingHeight: number;
+    placeAbove: boolean;
+    backgroundColor: string;
+    lines: string[];
+  }>({
+    name: 'measureLabelBox',
+    checkEventOn: () => false,
+    draw: (ctx, attrs) => {
+      const {
+        centerX,
+        anchorTopY,
+        anchorBottomY,
+        boundingWidth,
+        boundingHeight,
+        placeAbove,
+        backgroundColor,
+        lines,
+      } = attrs;
+      if (!lines || lines.length === 0) return;
+
+      ctx.save();
+      ctx.font = '500 11px -apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif';
+      const padX = 10;
+      const padY = 6;
+      const lineHeight = 16;
+      let maxTextW = 0;
+      for (const line of lines) {
+        maxTextW = Math.max(maxTextW, ctx.measureText(line).width);
+      }
+      const boxW = Math.ceil(maxTextW + padX * 2);
+      const boxH = lines.length * lineHeight + padY * 2;
+      const gap = 8;
+
+      let boxY = placeAbove ? anchorTopY - gap - boxH : anchorBottomY + gap;
+      if (placeAbove && boxY < 4) {
+        boxY = Math.min(Math.max(4, boundingHeight - boxH - 4), anchorBottomY + gap);
+      } else if (!placeAbove && boxY + boxH > boundingHeight - 4) {
+        boxY = Math.max(4, anchorTopY - gap - boxH);
+      }
+
+      const boxX = Math.max(6, Math.min(Math.max(6, boundingWidth - boxW - 6), centerX - boxW / 2));
+
+      drawRoundedRectPath(ctx, boxX, boxY, boxW, boxH, 6);
+      ctx.fillStyle = backgroundColor;
+      ctx.fill();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      lines.forEach((line, idx) => {
+        const textY = boxY + padY + lineHeight * idx + lineHeight / 2;
+        ctx.fillText(line, boxX + boxW / 2, textY);
+      });
       ctx.restore();
     },
   });
@@ -1319,99 +1383,249 @@ function linearYAtX(
     },
   });
 
-  // 6. Price & Bar Measure Ruler
+  // 6. TradingView-Style Price & Bar Measure Ruler (Transient, 3-line stats, perpendicular arrows, blue X/Y range)
+  const buildMeasureContext = (
+    chart: {
+      getSymbol: () => { ticker?: string; pricePrecision?: number } | null;
+      getDataList: () => ReadonlyArray<{ timestamp: number; volume?: number }>;
+    },
+    overlay: Overlay<unknown>,
+    yAxis: { isInCandle?: () => boolean } | null | undefined
+  ) => {
+    const [p1, p2] = overlay.points;
+    const dataList = chart.getDataList() ?? [];
+    const timestamps = dataList.map((b) => b.timestamp);
+    const idx1 = resolveBarIndexFromPoint(timestamps, p1) ?? 0;
+    const idx2 = resolveBarIndexFromPoint(timestamps, p2) ?? idx1;
+    const { symbol, precision, isCandlePane } = resolveOverlaySymbolAndCandleFlag(
+      chart,
+      overlay,
+      yAxis
+    );
+    return computeMeasureStats({
+      startVal: p1.value ?? 0,
+      endVal: p2.value ?? 0,
+      startIndex: idx1,
+      endIndex: idx2,
+      startTimestamp: p1.timestamp,
+      endTimestamp: p2.timestamp,
+      dataList,
+      symbol,
+      precision,
+      isCandlePane,
+    });
+  };
+
   registerOverlay({
     name: 'measureRuler',
     totalStep: 3,
-    needDefaultPointFigure: true,
-    needDefaultXAxisFigure: true,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
     needDefaultYAxisFigure: false,
-    createPointFigures: ({ chart, coordinates, overlay, yAxis }) => {
-      if (coordinates.length === 2 && overlay.points.length >= 2) {
-        const [c1, c2] = coordinates;
-        const [p1, p2] = overlay.points;
-        const { symbol, precision, isCandlePane } = resolveOverlaySymbolAndCandleFlag(
-          chart,
-          overlay,
-          yAxis
-        );
-        const v1 = p1.value ?? 0;
-        const v2 = p2.value ?? 0;
-        const snappedV1 = snapOverlayPriceForSymbol(symbol, v1, isCandlePane);
-        const snappedV2 = snapOverlayPriceForSymbol(symbol, v2, isCandlePane);
-        const priceDiff = snappedV2 - snappedV1;
-        const pct = snappedV1 !== 0 ? (priceDiff / snappedV1) * 100 : 0;
-        const barDiff = Math.abs((p2.dataIndex ?? 0) - (p1.dataIndex ?? 0));
-        const isUp = priceDiff >= 0;
+    performEventMoveForDrawing: ({ currentStep, points, performPoint }) => {
+      if (typeof performPoint.value !== 'number') return;
+      const snapped = snapOverlayPriceForSymbol(getActiveDrawingSymbol(), performPoint.value);
+      if (currentStep === 1 && points[0]) {
+        points[0].value = snapped;
+      } else if (currentStep === 2 && points[1]) {
+        points[1].value = snapped;
+      }
+    },
+    createPointFigures: ({ chart, coordinates, overlay, bounding, yAxis }) => {
+      if (coordinates.length < 2 || overlay.points.length < 2) return [];
+      const [c1, c2] = coordinates;
+      const stats = buildMeasureContext(chart, overlay, yAxis);
 
-        const x = Math.min(c1.x, c2.x);
-        const y = Math.min(c1.y, c2.y);
-        const width = Math.abs(c2.x - c1.x);
-        const height = Math.abs(c2.y - c1.y);
+      const x = Math.min(c1.x, c2.x);
+      const y = Math.min(c1.y, c2.y);
+      const width = Math.abs(c2.x - c1.x);
+      const height = Math.abs(c2.y - c1.y);
+      const midX = (c1.x + c2.x) / 2;
+      const midY = (c1.y + c2.y) / 2;
 
-        const bg = isUp ? 'rgba(38, 166, 154, 0.2)' : 'rgba(239, 83, 80, 0.2)';
-        const accent = isUp ? '#26a69a' : '#ef5350';
-        const sign = isUp ? '+' : '';
-        const absDiffFormatted = formatOverlayPriceForSymbol(
-          symbol,
-          Math.abs(priceDiff),
-          precision,
-          isCandlePane
-        );
-        const diffFormatted = priceDiff < 0 ? `-${absDiffFormatted}` : `${sign}${absDiffFormatted}`;
-        const label = `${diffFormatted} (${sign}${pct.toFixed(2)}%) · ${barDiff} bars`;
+      const figures: Array<{
+        type: string;
+        attrs: unknown;
+        styles?: unknown;
+        ignoreEvent?: boolean;
+      }> = [
+        {
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: { x, y, width, height },
+          styles: { style: 'fill', color: stats.fillColor },
+        },
+      ];
 
-        return [
+      // Vertical directional arrow (center X, from start Y to end Y)
+      const dy = c2.y - c1.y;
+      if (Math.abs(dy) >= 2) {
+        const dirY = dy > 0 ? 1 : -1;
+        const head = Math.min(7, Math.abs(dy) * 0.45);
+        figures.push(
           {
-            type: 'rect',
-            attrs: { x, y, width, height },
-            styles: { style: 'stroke_fill', color: bg, borderColor: accent, borderSize: 1 },
+            type: 'line',
+            ignoreEvent: true,
+            attrs: { coordinates: [{ x: midX, y: c1.y }, { x: midX, y: c2.y }] },
+            styles: { color: stats.accentColor, size: 1 },
           },
           {
             type: 'line',
-            attrs: {
-              coordinates: [
-                { x: c1.x, y: (c1.y + c2.y) / 2 },
-                { x: c2.x, y: (c1.y + c2.y) / 2 },
-              ],
-            },
-            styles: { style: 'dashed', color: accent, size: 1 },
-          },
-          {
-            type: 'line',
-            attrs: {
-              coordinates: [
-                { x: (c1.x + c2.x) / 2, y: c1.y },
-                { x: (c1.x + c2.x) / 2, y: c2.y },
-              ],
-            },
-            styles: { style: 'dashed', color: accent, size: 1 },
-          },
-          {
-            type: 'text',
             ignoreEvent: true,
             attrs: {
-              x: (c1.x + c2.x) / 2,
-              y: isUp ? y - 12 : y + height + 12,
-              text: label,
-              align: 'center',
-              baseline: 'middle',
+              coordinates: [
+                { x: midX - head * 0.7, y: c2.y - dirY * head },
+                { x: midX, y: c2.y },
+                { x: midX + head * 0.7, y: c2.y - dirY * head },
+              ],
             },
-            styles: {
-              color: '#ffffff',
-              backgroundColor: accent,
-              paddingLeft: 8,
-              paddingRight: 8,
-              paddingTop: 4,
-              paddingBottom: 4,
-              borderRadius: 4,
-              size: 11,
-              family: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif',
-            },
-          },
-        ];
+            styles: { color: stats.accentColor, size: 1 },
+          }
+        );
       }
-      return [];
+
+      // Horizontal directional arrow (center Y, from start X to end X)
+      const dx = c2.x - c1.x;
+      if (stats.barDiffAbs > 0 && Math.abs(dx) >= 2) {
+        const dirX = dx > 0 ? 1 : -1;
+        const head = Math.min(7, Math.abs(dx) * 0.45);
+        figures.push(
+          {
+            type: 'line',
+            ignoreEvent: true,
+            attrs: { coordinates: [{ x: c1.x, y: midY }, { x: c2.x, y: midY }] },
+            styles: { color: stats.accentColor, size: 1 },
+          },
+          {
+            type: 'line',
+            ignoreEvent: true,
+            attrs: {
+              coordinates: [
+                { x: c2.x - dirX * head, y: midY - head * 0.7 },
+                { x: c2.x, y: midY },
+                { x: c2.x - dirX * head, y: midY + head * 0.7 },
+              ],
+            },
+            styles: { color: stats.accentColor, size: 1 },
+          }
+        );
+      }
+
+      figures.push({
+        type: 'measureLabelBox',
+        ignoreEvent: true,
+        attrs: {
+          centerX: midX,
+          anchorTopY: y,
+          anchorBottomY: y + height,
+          boundingWidth: bounding.width,
+          boundingHeight: bounding.height,
+          placeAbove: stats.isUp,
+          backgroundColor: stats.accentColor,
+          lines: [stats.line1, stats.line2, stats.line3],
+        },
+      });
+
+      return figures;
+    },
+    createYAxisFigures: ({ chart, coordinates, overlay, bounding, yAxis }) => {
+      if (coordinates.length < 2 || overlay.points.length < 2) return [];
+      const [c1, c2] = coordinates;
+      const stats = buildMeasureContext(chart, overlay, yAxis);
+      const isFromZero = yAxis?.isFromZero?.() ?? true;
+      const topY = Math.min(c1.y, c2.y);
+      const bandH = Math.abs(c2.y - c1.y);
+
+      const figures: Array<{
+        type: string;
+        attrs: unknown;
+        styles?: unknown;
+        ignoreEvent?: boolean;
+      }> = [];
+      if (bandH > 0) {
+        figures.push({
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: { x: 0, y: topY, width: bounding.width, height: bandH },
+          styles: { style: 'fill', color: 'rgba(41, 98, 255, 0.16)' },
+        });
+      }
+
+      const endpoints = [
+        { y: c1.y, text: stats.startPriceLabel, priority: 0 },
+        { y: c2.y, text: stats.endPriceLabel, priority: 1 },
+      ].filter((pt) => Number.isFinite(pt.y) && pt.y >= -2 && pt.y <= bounding.height + 2 && pt.text);
+
+      if (endpoints.length > 0) {
+        const adjusted = resolveNonOverlappingYPositions(
+          endpoints.map((e) => ({ y: e.y, priority: e.priority })),
+          bounding.height,
+          18
+        );
+        endpoints.forEach((pt, idx) => {
+          const pill = buildTradingViewYAxisPill({
+            boundingWidth: bounding.width,
+            boundingHeight: bounding.height,
+            isFromZero,
+            y: adjusted[idx],
+            text: pt.text,
+            color: '#2962ff',
+          });
+          if (pill) figures.push(pill);
+        });
+      }
+      return figures;
+    },
+    createXAxisFigures: ({ chart, coordinates, overlay, bounding, yAxis }) => {
+      if (coordinates.length < 2 || overlay.points.length < 2) return [];
+      const [c1, c2] = coordinates;
+      const stats = buildMeasureContext(chart, overlay, yAxis);
+      const leftX = Math.min(c1.x, c2.x);
+      const bandW = Math.abs(c2.x - c1.x);
+
+      const figures: Array<{
+        type: string;
+        attrs: unknown;
+        styles?: unknown;
+        ignoreEvent?: boolean;
+      }> = [];
+      if (bandW > 0) {
+        figures.push({
+          type: 'rect',
+          ignoreEvent: true,
+          attrs: { x: leftX, y: 0, width: bandW, height: bounding.height },
+          styles: { style: 'fill', color: 'rgba(41, 98, 255, 0.16)' },
+        });
+      }
+
+      const addDatePill = (rawX: number, label: string) => {
+        if (!label || !Number.isFinite(rawX) || rawX < 0 || rawX > bounding.width) return;
+        const clampedX = Math.max(40, Math.min(Math.max(40, bounding.width - 40), rawX));
+        figures.push({
+          type: 'text',
+          ignoreEvent: true,
+          attrs: { x: clampedX, y: 2, text: label, align: 'center', baseline: 'top' },
+          styles: {
+            style: 'fill',
+            color: '#ffffff',
+            backgroundColor: '#2962ff',
+            paddingLeft: 6,
+            paddingRight: 6,
+            paddingTop: 3,
+            paddingBottom: 3,
+            borderRadius: 2,
+            size: 11,
+            weight: '500',
+            family: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, Ubuntu, sans-serif',
+          },
+        });
+      };
+
+      addDatePill(c1.x, stats.startDateLabel);
+      if (Math.abs(c2.x - c1.x) >= 68) {
+        addDatePill(c2.x, stats.endDateLabel);
+      }
+      return figures;
     },
   });
 

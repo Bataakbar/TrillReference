@@ -292,6 +292,10 @@ export default function TradingViewWorkspace({
   const overlayInteractedRef = useRef<boolean>(false);
   const selectedOverlayIdRef = useRef<string | null>(null);
   selectedOverlayIdRef.current = selectedOverlayId;
+  const frozenMeasureIdRef = useRef<string | null>(null);
+  const justFrozeMeasureRef = useRef<boolean>(false);
+  const measurePressRef = useRef<{ x: number; y: number; button: number } | null>(null);
+  const shiftMeasurePendingRef = useRef<{ x: number; y: number } | null>(null);
 
   // Panels & modals
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
@@ -607,12 +611,22 @@ export default function TradingViewWorkspace({
     await onSignOut?.();
   }, [flushCloudPending, onSignOut]);
 
+  const dismissFrozenMeasure = useCallback(() => {
+    const id = frozenMeasureIdRef.current;
+    if (!id) return;
+    frozenMeasureIdRef.current = null;
+    justFrozeMeasureRef.current = false;
+    chartRef.current?.removeOverlay({ id });
+  }, []);
+
   // Persist completed overlays for active symbol (local cache + Supabase cloud)
   const persistCurrentOverlays = useCallback(() => {
     const chart = chartRef.current;
     if (!chart) return;
     const all = chart.getOverlays();
-    const completed = all.filter((ov) => ov.id !== pendingOverlayIdRef.current);
+    const completed = all.filter(
+      (ov) => ov.id !== pendingOverlayIdRef.current && ov.name !== 'measureRuler'
+    );
     completedOverlayIdsRef.current = completed.map((ov) => ov.id);
     setDrawingCount(completed.length);
 
@@ -759,22 +773,33 @@ export default function TradingViewWorkspace({
           isCandlePane
         );
         chartRef.current?.overrideOverlay({ id: event.overlay.id, points: snappedPts });
+
+        // TradingView Measure tool: freeze on chart after 2nd click, auto-exit tool, never persist or select
+        if (event.overlay.name === 'measureRuler') {
+          frozenMeasureIdRef.current = event.overlay.id;
+          justFrozeMeasureRef.current = true;
+          return;
+        }
+
         persistCurrentOverlays();
         syncSelectedOverlay(event.overlay.id);
       },
       onSelected: (event: OverlayEvent<unknown>) => {
+        if (event?.overlay?.name === 'measureRuler') return;
         if (event?.overlay?.id && pendingOverlayIdRef.current !== event.overlay.id) {
           overlayInteractedRef.current = true;
           syncSelectedOverlay(event.overlay.id);
         }
       },
       onClick: (event: OverlayEvent<unknown>) => {
+        if (event?.overlay?.name === 'measureRuler') return;
         if (event?.overlay?.id && pendingOverlayIdRef.current !== event.overlay.id) {
           overlayInteractedRef.current = true;
           syncSelectedOverlay(event.overlay.id);
         }
       },
       onDoubleClick: (event: OverlayEvent<unknown>) => {
+        if (event?.overlay?.name === 'measureRuler') return;
         if (
           event?.overlay?.id &&
           pendingOverlayIdRef.current !== event.overlay.id
@@ -831,6 +856,8 @@ export default function TradingViewWorkspace({
 
       loadedOverlaySymbolRef.current = sym;
       pendingOverlayIdRef.current = null;
+      frozenMeasureIdRef.current = null;
+      justFrozeMeasureRef.current = false;
       setActiveTool(null);
       setSelectedOverlayId(null);
       setSelectedOverlayMeta(null);
@@ -1395,6 +1422,9 @@ export default function TradingViewWorkspace({
         chart.removeOverlay({ id: pendingOverlayIdRef.current });
         pendingOverlayIdRef.current = null;
       }
+      if (toolKey === 'measureRuler') {
+        dismissFrozenMeasure();
+      }
 
       setEditingCallout(null);
       setEditingImage(null);
@@ -1424,7 +1454,7 @@ export default function TradingViewWorkspace({
         pendingOverlayIdRef.current = overlayId;
       }
     },
-    [createOverlayHandlers]
+    [createOverlayHandlers, dismissFrozenMeasure]
   );
 
   const handleCycleMagnet = useCallback(() => {
@@ -1701,6 +1731,8 @@ export default function TradingViewWorkspace({
         }
         if (activeTool) {
           cancelPendingDrawing();
+        } else if (frozenMeasureIdRef.current) {
+          dismissFrozenMeasure();
         } else if (selectedOverlayIdRef.current) {
           setSelectedOverlayId(null);
           setSelectedOverlayMeta(null);
@@ -2286,11 +2318,63 @@ export default function TradingViewWorkspace({
           <div
             ref={canvasContainerRef}
             data-testid="chart-canvas"
-            onMouseDown={() => {
+            onMouseDown={(e) => {
               overlayInteractedRef.current = false;
+              measurePressRef.current = { x: e.clientX, y: e.clientY, button: e.button };
+              if (e.button === 0 && e.shiftKey && !activeTool && !pendingOverlayIdRef.current) {
+                shiftMeasurePendingRef.current = { x: e.clientX, y: e.clientY };
+                handleSelectTool('measureRuler');
+              } else {
+                shiftMeasurePendingRef.current = null;
+                if (e.button === 2 && frozenMeasureIdRef.current) {
+                  dismissFrozenMeasure();
+                }
+              }
+            }}
+            onMouseMove={(e) => {
+              if (
+                e.buttons === 1 &&
+                shiftMeasurePendingRef.current &&
+                Math.hypot(
+                  e.clientX - shiftMeasurePendingRef.current.x,
+                  e.clientY - shiftMeasurePendingRef.current.y
+                ) > 6
+              ) {
+                shiftMeasurePendingRef.current = null;
+                cancelPendingDrawing();
+              }
+              if (
+                e.buttons === 1 &&
+                frozenMeasureIdRef.current &&
+                measurePressRef.current &&
+                Math.hypot(
+                  e.clientX - measurePressRef.current.x,
+                  e.clientY - measurePressRef.current.y
+                ) > 4
+              ) {
+                dismissFrozenMeasure();
+              }
+            }}
+            onMouseUp={() => {
+              shiftMeasurePendingRef.current = null;
+            }}
+            onContextMenu={(e) => {
+              if (frozenMeasureIdRef.current) {
+                e.preventDefault();
+                dismissFrozenMeasure();
+              }
             }}
             onClick={() => {
               window.requestAnimationFrame(() => {
+                if (justFrozeMeasureRef.current) {
+                  justFrozeMeasureRef.current = false;
+                } else if (
+                  frozenMeasureIdRef.current &&
+                  !pendingOverlayIdRef.current &&
+                  activeTool !== 'measureRuler'
+                ) {
+                  dismissFrozenMeasure();
+                }
                 if (!overlayInteractedRef.current && selectedOverlayIdRef.current && !activeTool) {
                   setSelectedOverlayId(null);
                   setSelectedOverlayMeta(null);

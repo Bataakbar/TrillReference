@@ -69,6 +69,8 @@ export function serializeOverlays(overlays: RawOverlayLike[]): SerializedOverlay
   const result: SerializedOverlay[] = [];
   for (const ov of overlays) {
     if (typeof ov?.name !== 'string' || !ov.name) continue;
+    // TradingView Measure tool is transient and never persisted to storage
+    if (ov.name === 'measureRuler') continue;
     if (!Array.isArray(ov.points) || ov.points.length === 0) continue;
 
     const validPoints = ov.points
