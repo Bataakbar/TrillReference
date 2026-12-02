@@ -766,6 +766,13 @@ export default function TradingViewWorkspace({
           });
           return;
         }
+        // TradingView Measure tool: freeze on chart after 2nd click, auto-exit tool, never persist or select
+        if (event.overlay.name === 'measureRuler') {
+          frozenMeasureIdRef.current = event.overlay.id;
+          justFrozeMeasureRef.current = true;
+          return;
+        }
+
         const isCandlePane = !event.overlay.paneId || event.overlay.paneId === 'candle_pane';
         const snappedPts = snapOverlayPointsForSymbol(
           activeSymbolRef.current,
@@ -773,13 +780,6 @@ export default function TradingViewWorkspace({
           isCandlePane
         );
         chartRef.current?.overrideOverlay({ id: event.overlay.id, points: snappedPts });
-
-        // TradingView Measure tool: freeze on chart after 2nd click, auto-exit tool, never persist or select
-        if (event.overlay.name === 'measureRuler') {
-          frozenMeasureIdRef.current = event.overlay.id;
-          justFrozeMeasureRef.current = true;
-          return;
-        }
 
         persistCurrentOverlays();
         syncSelectedOverlay(event.overlay.id);

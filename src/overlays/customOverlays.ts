@@ -18,7 +18,7 @@ import {
   resolveThemeAwareOverlayColor,
   snapOverlayPriceForSymbol,
 } from './overlayPriceSnap';
-import { computeMeasureStats } from './measureMath';
+import { computeMeasureStats, formatMeasureAxisDate } from './measureMath';
 
 export function buildKLineOverlayStyles(style: DrawingOverlayStyle): DeepPartial<OverlayStyle> {
   const dash = lineDashToKLine(style.lineStyle);
@@ -1384,6 +1384,37 @@ function linearYAtX(
   });
 
   // 6. TradingView-Style Price & Bar Measure Ruler (Transient, 3-line stats, perpendicular arrows, blue X/Y range)
+  const resolveMeasureBarIndex = (
+    dataList: ReadonlyArray<{ timestamp: number }>,
+    pt: { timestamp?: number; dataIndex?: number } | undefined
+  ): number => {
+    const len = dataList.length;
+    if (len === 0 || !pt) return 0;
+    if (typeof pt.dataIndex === 'number' && Number.isFinite(pt.dataIndex)) {
+      const idx = Math.round(pt.dataIndex);
+      if (idx >= 0 && idx < len && (typeof pt.timestamp !== 'number' || dataList[idx]?.timestamp === pt.timestamp)) {
+        return idx;
+      }
+    }
+    if (typeof pt.timestamp === 'number' && Number.isFinite(pt.timestamp)) {
+      let lo = 0;
+      let hi = len - 1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const ts = dataList[mid].timestamp;
+        if (ts === pt.timestamp) return mid;
+        if (ts < pt.timestamp) lo = mid + 1;
+        else hi = mid - 1;
+      }
+      if (lo >= len) return len - 1;
+      if (lo === 0) return 0;
+      return Math.abs(dataList[lo].timestamp - pt.timestamp) < Math.abs(dataList[lo - 1].timestamp - pt.timestamp)
+        ? lo
+        : lo - 1;
+    }
+    return 0;
+  };
+
   const buildMeasureContext = (
     chart: {
       getSymbol: () => { ticker?: string; pricePrecision?: number } | null;
@@ -1394,9 +1425,8 @@ function linearYAtX(
   ) => {
     const [p1, p2] = overlay.points;
     const dataList = chart.getDataList() ?? [];
-    const timestamps = dataList.map((b) => b.timestamp);
-    const idx1 = resolveBarIndexFromPoint(timestamps, p1) ?? 0;
-    const idx2 = resolveBarIndexFromPoint(timestamps, p2) ?? idx1;
+    const idx1 = resolveMeasureBarIndex(dataList, p1);
+    const idx2 = resolveMeasureBarIndex(dataList, p2);
     const { symbol, precision, isCandlePane } = resolveOverlaySymbolAndCandleFlag(
       chart,
       overlay,
@@ -1422,15 +1452,6 @@ function linearYAtX(
     needDefaultPointFigure: false,
     needDefaultXAxisFigure: false,
     needDefaultYAxisFigure: false,
-    performEventMoveForDrawing: ({ currentStep, points, performPoint }) => {
-      if (typeof performPoint.value !== 'number') return;
-      const snapped = snapOverlayPriceForSymbol(getActiveDrawingSymbol(), performPoint.value);
-      if (currentStep === 1 && points[0]) {
-        points[0].value = snapped;
-      } else if (currentStep === 2 && points[1]) {
-        points[1].value = snapped;
-      }
-    },
     createPointFigures: ({ chart, coordinates, overlay, bounding, yAxis }) => {
       if (coordinates.length < 2 || overlay.points.length < 2) return [];
       const [c1, c2] = coordinates;
@@ -1531,7 +1552,14 @@ function linearYAtX(
     createYAxisFigures: ({ chart, coordinates, overlay, bounding, yAxis }) => {
       if (coordinates.length < 2 || overlay.points.length < 2) return [];
       const [c1, c2] = coordinates;
-      const stats = buildMeasureContext(chart, overlay, yAxis);
+      const [p1, p2] = overlay.points;
+      const { symbol, precision, isCandlePane } = resolveOverlaySymbolAndCandleFlag(
+        chart,
+        overlay,
+        yAxis
+      );
+      const startPriceLabel = formatOverlayPriceForSymbol(symbol, p1.value ?? 0, precision, isCandlePane);
+      const endPriceLabel = formatOverlayPriceForSymbol(symbol, p2.value ?? 0, precision, isCandlePane);
       const isFromZero = yAxis?.isFromZero?.() ?? true;
       const topY = Math.min(c1.y, c2.y);
       const bandH = Math.abs(c2.y - c1.y);
@@ -1552,8 +1580,8 @@ function linearYAtX(
       }
 
       const endpoints = [
-        { y: c1.y, text: stats.startPriceLabel, priority: 0 },
-        { y: c2.y, text: stats.endPriceLabel, priority: 1 },
+        { y: c1.y, text: startPriceLabel, priority: 0 },
+        { y: c2.y, text: endPriceLabel, priority: 1 },
       ].filter((pt) => Number.isFinite(pt.y) && pt.y >= -2 && pt.y <= bounding.height + 2 && pt.text);
 
       if (endpoints.length > 0) {
@@ -1576,10 +1604,22 @@ function linearYAtX(
       }
       return figures;
     },
-    createXAxisFigures: ({ chart, coordinates, overlay, bounding, yAxis }) => {
+    createXAxisFigures: ({ chart, coordinates, overlay, bounding }) => {
       if (coordinates.length < 2 || overlay.points.length < 2) return [];
       const [c1, c2] = coordinates;
-      const stats = buildMeasureContext(chart, overlay, yAxis);
+      const [p1, p2] = overlay.points;
+      const dataList = chart.getDataList() ?? [];
+      const idx1 = resolveMeasureBarIndex(dataList, p1);
+      const idx2 = resolveMeasureBarIndex(dataList, p2);
+      const ts1 = p1.timestamp ?? dataList[idx1]?.timestamp;
+      const ts2 = p2.timestamp ?? dataList[idx2]?.timestamp;
+      const avgBarStep =
+        dataList.length > 1
+          ? Math.abs(dataList[dataList.length - 1].timestamp - dataList[0].timestamp) / (dataList.length - 1)
+          : 86_400_000;
+      const includeTime = avgBarStep < 86_400_000;
+      const startDateLabel = formatMeasureAxisDate(ts1, includeTime);
+      const endDateLabel = formatMeasureAxisDate(ts2, includeTime);
       const leftX = Math.min(c1.x, c2.x);
       const bandW = Math.abs(c2.x - c1.x);
 
@@ -1621,9 +1661,9 @@ function linearYAtX(
         });
       };
 
-      addDatePill(c1.x, stats.startDateLabel);
+      addDatePill(c1.x, startDateLabel);
       if (Math.abs(c2.x - c1.x) >= 68) {
-        addDatePill(c2.x, stats.endDateLabel);
+        addDatePill(c2.x, endDateLabel);
       }
       return figures;
     },
