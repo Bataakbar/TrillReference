@@ -19,6 +19,25 @@ import {
 } from './lib/cloudStorage';
 import type { SerializedOverlay } from './types/chart';
 
+const ACTIVE_USER_STORAGE_KEY = 'meridian_active_user_id';
+
+function clearLocalWorkspaceCache() {
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const key = window.localStorage.key(i);
+      if (key && key.startsWith('meridian_')) {
+        toRemove.push(key);
+      }
+    }
+    for (const k of toRemove) {
+      window.localStorage.removeItem(k);
+    }
+  } catch {
+    // Ignore storage cleanup issues
+  }
+}
+
 export default function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [checkingAuth, setCheckingAuth] = useState<boolean>(true);
@@ -31,6 +50,18 @@ export default function App() {
   const hydrateForSession = useCallback(async (activeSession: Session) => {
     const uid = activeSession.user.id;
     if (hydratedUserIdRef.current === uid) return;
+
+    // Isolate per-user local cache: if a different user logs in on the same browser,
+    // wipe any leftover meridian_* keys before reading/migrating workspace state.
+    try {
+      const lastUid = window.localStorage.getItem(ACTIVE_USER_STORAGE_KEY);
+      if (lastUid !== uid) {
+        clearLocalWorkspaceCache();
+        window.localStorage.setItem(ACTIVE_USER_STORAGE_KEY, uid);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
 
     setHydratingWorkspace(true);
     try {
@@ -104,20 +135,7 @@ export default function App() {
   const handleSignOut = useCallback(async () => {
     if (!supabase) return;
     await supabase.auth.signOut();
-    try {
-      const toRemove: string[] = [];
-      for (let i = 0; i < window.localStorage.length; i++) {
-        const key = window.localStorage.key(i);
-        if (key && key.startsWith('meridian_')) {
-          toRemove.push(key);
-        }
-      }
-      for (const k of toRemove) {
-        window.localStorage.removeItem(k);
-      }
-    } catch {
-      // Ignore storage cleanup issues
-    }
+    clearLocalWorkspaceCache();
     hydratedUserIdRef.current = null;
     setSession(null);
     setCloudState(null);
